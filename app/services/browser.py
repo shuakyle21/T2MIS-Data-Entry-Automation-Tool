@@ -13,7 +13,7 @@ def create_page(timeout_ms=20000):
         context = browser.new_context(no_viewport=True)
         context.set_default_timeout(timeout_ms)
         # A no-op listener stops Playwright auto-dismissing dialogs, so the
-        # operator answers them in Chrome (verified in Gate 0).
+        # operator answers them in Chrome.
         context.on("dialog", lambda dialog: None)
         return pw, browser, context.new_page()
     except Exception:

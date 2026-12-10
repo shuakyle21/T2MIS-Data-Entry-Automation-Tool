@@ -141,7 +141,7 @@ $('PWDClientID').addEventListener('change', e => {{
 
 
 def stage2_page(path, query):
-    """Fake Stage 2 page for a TVIAdmin path, or None. Shared with the harness."""
+    """Fake Stage 2 page for a TVIAdmin path, or None."""
     q = {k: v[0] for k, v in query.items()}
     sched = q.get("SchSchedId")
     if path.endswith("/SearchStudent"):

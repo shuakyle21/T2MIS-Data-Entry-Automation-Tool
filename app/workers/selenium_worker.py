@@ -1,6 +1,6 @@
 """QThread worker that runs the browser fill/search loop off the GUI thread.
 
-Protocol (mirrors the CLI script):
+Protocol:
 - Worker opens one Chrome session, navigates to T2MIS home, emits
   login_required, and blocks until the UI calls confirm_login().
 - Stage 1 (encode): fills the registration form (fill-only, never submits),

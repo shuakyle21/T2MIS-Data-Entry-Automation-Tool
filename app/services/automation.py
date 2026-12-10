@@ -1,8 +1,7 @@
-"""Form-filling engine ported from main.py, on Playwright.
+"""Playwright form-filling engine for the T2MIS registration and enroll pages.
 
 Qt-free on purpose: the QThread worker calls into these functions, and the
-UI layer never touches the driver. Locators, retry semantics, and fill order
-are verbatim preserves of the proven script.
+UI layer never touches the browser.
 """
 
 import difflib
@@ -48,7 +47,7 @@ def _fill_by_xpath(page, xpath, value):
     """Fill a text input located by XPath (for fields without an id)."""
     el = page.locator(xpath).first
     el.clear()
-    el.press_sequentially(value)  # real key events, like send_keys
+    el.press_sequentially(value)  # real key events for the page's handlers
     el.dispatch_event("change")
     return el
 
@@ -372,8 +371,7 @@ def search_learner_for_enroll(page, learner_id, sched_id=None, navigate=True):
     _click(page, SEARCH_BTN_XPATH)
     # Result: ScheduleEnrollsAdd link on hit (row also holds the <code>
     # learner ID and <strong> name for the log); otherwise no-match.
-    # NOTE: search-only. The Enroll link is reported, never clicked —
-    # the operator verifies the name/DOB row and enrolls manually.
+    # The Enroll link is reported, never clicked.
     link = page.locator(ENROLL_LINK_XPATH).first
     try:
         link.wait_for(state="attached", timeout=5000)
@@ -382,7 +380,7 @@ def search_learner_for_enroll(page, learner_id, sched_id=None, navigate=True):
         enroll_ready = False
     uli_id = None
     if enroll_ready:
-        href = link.evaluate("a => a.href") or ""  # resolved, like Selenium
+        href = link.evaluate("a => a.href") or ""  # absolute, resolved URL
         link_sched = parse_qs(urlsplit(href).query).get("SchSchedId")
         if sched_id and link_sched != [str(sched_id).strip()]:
             raise ValueError(
