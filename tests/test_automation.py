@@ -381,6 +381,17 @@ class AutomationTest(unittest.TestCase):
             )
         self.assert_never_enrolled()
 
+    def test_slow_search_response_submits_once(self):
+        self.open(SEARCH_PATH + "744175")
+        # Response slower than _click's 3 s probe; sleeping here holds it back.
+        self.page.route("**/SearchStudentproc*", lambda r: (time.sleep(4), r.fallback()))
+        result = automation.search_learner_for_enroll(
+            self.page, "FAKE-1001", "744175", navigate=False
+        )
+        self.assertTrue(result["enroll_ready"])
+        self.assertEqual(self.paths(), [("GET", "/TVIAdmin/SearchStudentproc")])
+        self.assert_never_enrolled()
+
     def test_absent_schedule_field_skips_only_that_check(self):
         self.open(SEARCH_PATH + "744175&noSched=1")
         self.assertIsNone(automation.read_form_schedule(self.page))
