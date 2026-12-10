@@ -1,21 +1,15 @@
-"""Selenium form-filling engine ported from main.py.
+"""Playwright form-filling engine for the T2MIS registration and enroll pages.
 
 Qt-free on purpose: the QThread worker calls into these functions, and the
-UI layer never touches the driver. Locators, retry semantics, and fill order
-are verbatim preserves of the proven script.
+UI layer never touches the browser.
 """
 
 import difflib
 import math
 import re
+from urllib.parse import parse_qs, urlsplit
 
-from selenium.common.exceptions import (
-    ElementClickInterceptedException,
-    StaleElementReferenceException,
-)
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import Select, WebDriverWait
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 REGISTER_URL = "https://t2mis.tesda.gov.ph/Registration/Register"
 SEARCH_URL = "https://t2mis.tesda.gov.ph/Registration/SearchStudent"
@@ -49,55 +43,25 @@ ENROLL_DETAILS_XPATH = "//form[contains(@action, 'ScheduleEnrollsAdd')]"
 DEFAULT_SCHED_ID = "744175"
 
 
-def _fill_by_xpath(driver, wait, xpath, value, retries=3):
+def _fill_by_xpath(page, xpath, value):
     """Fill a text input located by XPath (for fields without an id)."""
-    for attempt in range(retries):
-        try:
-            el = wait.until(EC.visibility_of_element_located((By.XPATH, xpath)))
-            el.clear()
-            el.send_keys(value)
-            driver.execute_script(
-                "arguments[0].dispatchEvent(new Event('input', {bubbles:true}));"
-                "arguments[0].dispatchEvent(new Event('change', {bubbles:true}));",
-                el,
-            )
-            return el
-        except StaleElementReferenceException:
-            if attempt == retries - 1:
-                raise
+    el = page.locator(xpath).first
+    el.clear()
+    el.press_sequentially(value)  # real key events for the page's handlers
+    el.dispatch_event("change")
     return el
 
 
-def fill_text(driver, wait, field_id, value, retries=3):
-    """Fill a text input and dispatch input/change events for validation."""
-    for attempt in range(retries):
-        try:
-            el = wait.until(EC.visibility_of_element_located((By.ID, field_id)))
-            el.clear()
-            el.send_keys(value)
-            driver.execute_script(
-                "arguments[0].dispatchEvent(new Event('input', {bubbles:true}));"
-                "arguments[0].dispatchEvent(new Event('change', {bubbles:true}));",
-                el,
-            )
-            return el
-        except StaleElementReferenceException:
-            if attempt == retries - 1:
-                raise
-    return el
+def fill_text(page, field_id, value):
+    """Fill a text input and dispatch a change event for validation."""
+    return _fill_by_xpath(page, f"//*[@id='{field_id}']", value)
 
 
-def wait_for_dependent_options(wait, field_id, min_options=2, timeout=10):
-    """Wait until an AJAX-dependent SELECT is populated (fast poll)."""
-    dep_wait = WebDriverWait(wait._driver, timeout, poll_frequency=0.1)
-
-    def _populated(d):
-        try:
-            return len(Select(d.find_element(By.ID, field_id)).options) >= min_options
-        except StaleElementReferenceException:
-            return False  # DOM mid-replacement; keep polling
-
-    dep_wait.until(_populated)
+def wait_for_dependent_options(page, field_id, min_options=2, timeout=10):
+    """Wait until an AJAX-dependent SELECT is populated."""
+    page.locator(f"#{field_id} option").nth(min_options - 1).wait_for(
+        state="attached", timeout=timeout * 1000
+    )
 
 
 def int_to_roman(n):
@@ -119,234 +83,189 @@ def normalize_district(target):
     return t.lower()
 
 
-def select_by_fuzzy_text(driver, wait, field_id, target, retries=3):
+def select_by_fuzzy_text(page, field_id, target):
     """Select dropdown option by exact, token-weighted, then difflib match."""
     if field_id == "District":
         target_norm = normalize_district(target)
     else:
         target_norm = target.strip().lower()
-    last_exc = None
-    for _ in range(retries):
-        try:
-            el = wait.until(EC.element_to_be_clickable((By.ID, field_id)))
-            select = Select(el)
-            options = [(o.text, o.text.strip().lower()) for o in select.options]
+    el = page.locator(f"#{field_id}")
+    el.wait_for(state="visible")
+    texts = el.evaluate("s => Array.from(s.options, o => o.text)")
+    options = [(text, text.strip().lower()) for text in texts]
 
-            chosen = None
-            for text, norm in options:
-                if norm == target_norm:
-                    select.select_by_visible_text(text)
-                    chosen = text
-                    break
-            else:
-                def tokens(s):
-                    return set(re.findall(r"[a-z0-9]+", s))
+    chosen = None
+    for text, norm in options:
+        if norm == target_norm:
+            chosen = text
+            break
+    else:
+        def tokens(s):
+            return set(re.findall(r"[a-z0-9]+", s))
 
-                target_toks = tokens(target_norm)
-                opt_toks = [(text, tokens(norm)) for text, norm in options]
-                doc_freq = {}
-                for _, toks in opt_toks:
-                    for t in toks:
-                        doc_freq[t] = doc_freq.get(t, 0) + 1
-                n_opts = max(len(opt_toks), 1)
-                best, best_score = None, 0.0
-                for (text, norm), (_, toks) in zip(options, opt_toks):
-                    shared = target_toks & toks
-                    if not shared:
-                        continue
-                    score = sum(math.log(n_opts / doc_freq[t]) for t in shared)
-                    score -= 0.05 * len(toks)
-                    if score > best_score:
-                        best, best_score = text, score
-                if best is None:
-                    norms = [norm for _, norm in options]
-                    close = difflib.get_close_matches(target_norm, norms, n=1, cutoff=0.5)
-                    if close:
-                        best = next(text for text, norm in options if norm == close[0])
-                if best is None:
-                    available = [o.text for o in select.options]
-                    raise ValueError(
-                        f"No match for {field_id}={target!r}. Available: {available}"
-                    )
-                select.select_by_visible_text(best)
-                chosen = best
-            try:
-                el = driver.find_element(By.ID, field_id)
-                driver.execute_script(
-                    "arguments[0].dispatchEvent(new Event('change', {bubbles:true}));",
-                    el,
-                )
-            except StaleElementReferenceException:
-                pass  # selection already applied; stale dispatch is harmless
-            return chosen
-        except StaleElementReferenceException as e:
-            last_exc = e
-            continue
-    raise last_exc
+        target_toks = tokens(target_norm)
+        opt_toks = [(text, tokens(norm)) for text, norm in options]
+        doc_freq = {}
+        for _, toks in opt_toks:
+            for t in toks:
+                doc_freq[t] = doc_freq.get(t, 0) + 1
+        n_opts = max(len(opt_toks), 1)
+        best, best_score = None, 0.0
+        for (text, norm), (_, toks) in zip(options, opt_toks):
+            shared = target_toks & toks
+            if not shared:
+                continue
+            score = sum(math.log(n_opts / doc_freq[t]) for t in shared)
+            score -= 0.05 * len(toks)
+            if score > best_score:
+                best, best_score = text, score
+        if best is None:
+            norms = [norm for _, norm in options]
+            close = difflib.get_close_matches(target_norm, norms, n=1, cutoff=0.5)
+            if close:
+                best = next(text for text, norm in options if norm == close[0])
+        if best is None:
+            raise ValueError(
+                f"No match for {field_id}={target!r}. Available: {texts}"
+            )
+        chosen = best
+    # select_option fires input/change itself.
+    el.select_option(index=texts.index(chosen))
+    # A cascade can repopulate the list between the read and the select.
+    selected = el.evaluate(
+        "s => s.selectedIndex < 0 ? null : s.options[s.selectedIndex].text"
+    )
+    if selected != chosen:
+        raise ValueError(
+            f"{field_id}: selected {selected!r}, expected {chosen!r} "
+            "(options changed while selecting)."
+        )
+    return chosen
 
 
-def select_radio_by_name_value(driver, wait, name, value, retries=3):
+def select_radio_by_name_value(page, name, value):
     """Click a radio via name+value XPath (fires inline onclick check())."""
-    xpath = f"//input[@name='{name}'][@value='{value}']"
-    last_exc = None
-    for _ in range(retries):
-        try:
-            el = wait.until(EC.element_to_be_clickable((By.XPATH, xpath)))
-            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
-            try:
-                el.click()
-            except ElementClickInterceptedException:
-                driver.execute_script("arguments[0].click();", el)
-            try:
-                driver.execute_script(
-                    "arguments[0].dispatchEvent(new Event('change', {bubbles:true}));",
-                    el,
-                )
-                assert el.is_selected(), f"Radio {name}={value} did not select."
-            except StaleElementReferenceException:
-                el = driver.find_element(By.XPATH, xpath)
-                assert el.is_selected(), f"Radio {name}={value} did not select."
-            return True
-        except StaleElementReferenceException as e:
-            last_exc = e
-            continue
-    raise last_exc
+    el = _click(page, f"//input[@name='{name}'][@value='{value}']")
+    el.dispatch_event("change")
+    assert el.is_checked(), f"Radio {name}={value} did not select."
+    return True
 
 
-def open_register_menu(driver, wait):
+REGISTER_TOGGLE_XPATH = (
+    "//a[contains(@class, 'dropdown-toggle') and contains(normalize-space(.), 'REGISTER')]"
+)
+
+
+def open_register_menu(page):
     """Click the REGISTER dropdown toggle."""
-    _ensure_nav_expanded(driver, wait)
-    toggle = wait.until(
-        EC.element_to_be_clickable((
-            By.XPATH,
-            "//a[contains(@class, 'dropdown-toggle') and contains(normalize-space(.), 'REGISTER')]",
-        ))
-    )
+    _ensure_nav_expanded(page)
+    toggle = page.locator(REGISTER_TOGGLE_XPATH).first
     toggle.click()
-    wait.until(
-        EC.visibility_of_element_located((
-            By.XPATH,
-            "//li[contains(@class, 'open')]//a[contains(@href, 'SearchStudent')]",
-        ))
-    )
+    page.locator(
+        "//li[contains(@class, 'open')]//a[contains(@href, 'SearchStudent')]"
+    ).first.wait_for(state="visible")
     return toggle
 
 
-def _ensure_nav_expanded(driver, wait):
+def _ensure_nav_expanded(page):
     """Reveal the navbar on small viewports (hamburger collapse)."""
     try:
-        toggles = driver.find_elements(
-            By.XPATH,
-            "//a[contains(@class, 'dropdown-toggle') and contains(normalize-space(.), 'REGISTER')]",
-        )
-        if toggles and toggles[0].is_displayed():
+        toggles = page.locator(REGISTER_TOGGLE_XPATH)
+        if toggles.count() and toggles.first.is_visible():
             return
-        hamburger = driver.find_element(By.CSS_SELECTOR, "button.navbar-toggle")
-        if hamburger.is_displayed():
-            hamburger.click()
-            WebDriverWait(driver, 3, poll_frequency=0.1).until(
-                lambda d: any(
-                    t.is_displayed() for t in d.find_elements(
-                        By.XPATH,
-                        "//a[contains(@class, 'dropdown-toggle') and contains(normalize-space(.), 'REGISTER')]",
-                    )
-                )
-            )
+        hamburger = page.locator("button.navbar-toggle")
+        if hamburger.count() and hamburger.first.is_visible():
+            hamburger.first.click()
+            toggles.filter(visible=True).first.wait_for(timeout=3000)
     except Exception:
         pass  # full-width layout: nothing to expand
 
 
-def _click(driver, wait, xpath, retries=3):
-    """Scroll into view and click; falls back to JS on overlay cover."""
-    last_exc = None
-    for _ in range(retries):
-        try:
-            el = wait.until(EC.element_to_be_clickable((By.XPATH, xpath)))
-            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
-            try:
-                el.click()
-            except ElementClickInterceptedException:
-                driver.execute_script("arguments[0].click();", el)
-            return el
-        except StaleElementReferenceException as e:
-            last_exc = e
-            continue
-    raise last_exc
+def _click(page, xpath):
+    """Click once; falls back to a dispatched click when something covers it."""
+    el = page.locator(xpath).first
+    handle = el.element_handle()
+    handle.wait_for_element_state("visible")
+    handle.wait_for_element_state("enabled")
+    try:
+        # Probe only: a real click also waits on the navigation it starts,
+        # so its timeout cannot tell a covered element from a slow response.
+        el.click(trial=True, timeout=3000)
+    except PlaywrightTimeoutError:
+        el.dispatch_event("click")
+        return el
+    el.click()
+    return el
 
 
-def goto_register_form(driver, wait):
+def goto_register_form(page):
     """Navigate to the Register form. Skips reload if already there."""
-    if "Registration/Register" in (driver.current_url or ""):
+    form_ready = page.locator(f"#{FORM_READY_ID}")
+    if "Registration/Register" in (page.url or ""):
         try:
-            WebDriverWait(driver, 2, poll_frequency=0.1).until(
-                EC.visibility_of_element_located((By.ID, FORM_READY_ID))
-            )
-            return driver.current_url
+            form_ready.wait_for(state="visible", timeout=2000)
+            return page.url
         except Exception:
             pass
-    driver.get(REGISTER_URL)
+    page.goto(REGISTER_URL)
     try:
-        wait.until(EC.visibility_of_element_located((By.ID, FORM_READY_ID)))
-        return driver.current_url
+        form_ready.wait_for(state="visible")
+        return page.url
     except Exception:
         pass
-    driver.get(HOME_URL)
+    page.goto(HOME_URL)
     try:
-        open_register_menu(driver, wait)
-        reg_link = wait.until(
-            EC.element_to_be_clickable((
-                By.XPATH,
-                "//a[contains(@href, 'Registration/Register') or normalize-space(.)='REGISTER LEARNER']",
-            ))
-        )
-        reg_link.click()
+        open_register_menu(page)
+        page.locator(
+            "//a[contains(@href, 'Registration/Register') or normalize-space(.)='REGISTER LEARNER']"
+        ).first.click()
     except Exception:
-        driver.get(REGISTER_URL)
-    wait.until(EC.visibility_of_element_located((By.ID, FORM_READY_ID)))
-    return driver.current_url
+        page.goto(REGISTER_URL)
+    form_ready.wait_for(state="visible")
+    return page.url
 
 
-def fill_registration(driver, wait, data):
+def fill_registration(page, data):
     """Fill the form inside `.row.col-xs-12`. Fill-only: never submits."""
-    goto_register_form(driver, wait)
+    goto_register_form(page)
 
-    fill_text(driver, wait, "Family_name", data["last_name"])
-    fill_text(driver, wait, "First_name", data["first_name"])
+    fill_text(page, "Family_name", data["last_name"])
+    fill_text(page, "First_name", data["first_name"])
     if data["middle_name"]:
-        fill_text(driver, wait, "Middle_name", data["middle_name"])
-    fill_text(driver, wait, "DateOfBirth", data["dob"])
-    dob_actual = driver.find_element(By.ID, "DateOfBirth").get_attribute("value")
+        fill_text(page, "Middle_name", data["middle_name"])
+    fill_text(page, "DateOfBirth", data["dob"])
+    dob_actual = page.locator("#DateOfBirth").input_value()
     dob_mismatch = None
     if dob_actual != data["dob"]:
         dob_mismatch = f"DOB mismatch: entered {data['dob']!r}, field shows {dob_actual!r}"
 
-    actual_b_region = select_by_fuzzy_text(driver, wait, "BRegionId", data["b_region"])
-    wait_for_dependent_options(wait, "BProvinceId")
-    actual_b_province = select_by_fuzzy_text(driver, wait, "BProvinceId", data["b_province"])
-    wait_for_dependent_options(wait, "BCityId")
-    actual_b_city = select_by_fuzzy_text(driver, wait, "BCityId", data["b_city"])
+    actual_b_region = select_by_fuzzy_text(page, "BRegionId", data["b_region"])
+    wait_for_dependent_options(page, "BProvinceId")
+    actual_b_province = select_by_fuzzy_text(page, "BProvinceId", data["b_province"])
+    wait_for_dependent_options(page, "BCityId")
+    actual_b_city = select_by_fuzzy_text(page, "BCityId", data["b_city"])
 
-    actual_region = select_by_fuzzy_text(driver, wait, "RegionId", data["region"])
-    wait_for_dependent_options(wait, "ProvinceId")
-    actual_province = select_by_fuzzy_text(driver, wait, "ProvinceId", data["province"])
-    wait_for_dependent_options(wait, "CityId")
-    actual_city = select_by_fuzzy_text(driver, wait, "CityId", data["city"])
+    actual_region = select_by_fuzzy_text(page, "RegionId", data["region"])
+    wait_for_dependent_options(page, "ProvinceId")
+    actual_province = select_by_fuzzy_text(page, "ProvinceId", data["province"])
+    wait_for_dependent_options(page, "CityId")
+    actual_city = select_by_fuzzy_text(page, "CityId", data["city"])
 
-    actual_sex = select_by_fuzzy_text(driver, wait, "SexId", data["sex"])
+    actual_sex = select_by_fuzzy_text(page, "SexId", data["sex"])
 
     if data["mobile"]:
-        fill_text(driver, wait, "Contact_no", data["mobile"])
+        fill_text(page, "Contact_no", data["mobile"])
     if data["street"]:
-        fill_text(driver, wait, "Number_Street", data["street"])
+        fill_text(page, "Number_Street", data["street"])
     if data["barangay"]:
-        fill_text(driver, wait, "Barangay", data["barangay"])
+        fill_text(page, "Barangay", data["barangay"])
     actual_district = None
     if data["district"]:
-        wait_for_dependent_options(wait, "District")
-        actual_district = select_by_fuzzy_text(driver, wait, "District", data["district"])
+        wait_for_dependent_options(page, "District")
+        actual_district = select_by_fuzzy_text(page, "District", data["district"])
 
-    select_radio_by_name_value(driver, wait, "Allow", data["allow"])
-    select_radio_by_name_value(driver, wait, "Continue", data["continue"])
+    select_radio_by_name_value(page, "Allow", data["allow"])
+    select_radio_by_name_value(page, "Continue", data["continue"])
 
     # NOTE: fill-only. Never click input#sendRegister / Next — user verifies.
     return {
@@ -360,11 +279,11 @@ def fill_registration(driver, wait, data):
 
 # ---------------------------------------------------------------------------
 # Stage 2 — enrollment (schedule-first, then learner by ID).
-# Search-only by design: fills LearnerId + clicks Search, never clicks
-# EnrollLearner. The operator verifies the match and enrolls manually.
+# Search-only by design: fills LearnerId + clicks Search, never clicks the
+# learner-row Enroll link. The operator verifies the match and enrolls manually.
 # ---------------------------------------------------------------------------
 
-def goto_schedule_enroll(driver, wait, sched_id):
+def goto_schedule_enroll(page, sched_id):
     """Navigate to the SearchStudent enroll form for one SchSchedId.
 
     Skips navigation when the current page already shows the right
@@ -379,53 +298,52 @@ def goto_schedule_enroll(driver, wait, sched_id):
     and the legacy Add click is only a fallback.
     """
     sched_id = str(sched_id).strip()
-    try:
-        if f"SchSchedId={sched_id}" in (driver.current_url or ""):
-            WebDriverWait(driver, 2, poll_frequency=0.1).until(
-                EC.visibility_of_element_located((By.XPATH, LEARNER_ID_XPATH))
-            )
-            return driver.current_url
-    except Exception:
-        pass
+    learner_box = page.locator(LEARNER_ID_XPATH).first
+    if f"SchSchedId={sched_id}" in (page.url or ""):
+        try:
+            learner_box.wait_for(state="visible", timeout=2000)
+            return page.url
+        except PlaywrightTimeoutError:
+            pass
 
-    goto_register_form(driver, wait)
+    goto_register_form(page)
 
     enroll_xpath = f"//a[contains(@href, 'SchSchedId={sched_id}') and contains(., 'Enroll')]"
     try:
-        _click(driver, wait, enroll_xpath)
+        _click(page, enroll_xpath)
     except Exception:
         # Legacy structure: an Add link reveals the schedule table first.
-        _click(driver, wait, "//h4//a[contains(., 'Add')]")
-        _click(driver, wait, enroll_xpath)
+        _click(page, "//h4//a[contains(., 'Add')]")
+        _click(page, enroll_xpath)
     # The Enroll link lands on /TVIAdmin/SearchStudent?...&SchSchedId=...
     # carrying the search form; the header link is only a fallback.
     try:
-        wait.until(EC.visibility_of_element_located((By.XPATH, LEARNER_ID_XPATH)))
-    except Exception:
-        _click(driver, wait, "//h4//a[contains(@href, 'SearchStudent')]")
-        wait.until(EC.visibility_of_element_located((By.XPATH, LEARNER_ID_XPATH)))
-    return driver.current_url
+        learner_box.wait_for(state="visible")
+    except PlaywrightTimeoutError:
+        _click(page, "//h4//a[contains(@href, 'SearchStudent')]")
+        learner_box.wait_for(state="visible")
+    return page.url
 
 
-def read_form_schedule(driver):
-    """Return the hidden SchSchedId value on the search form, or None."""
-    try:
-        value = driver.find_element(By.XPATH, FORM_SCHED_XPATH).get_attribute(
-            "value"
-        )
-        return (value or "").strip() or None
-    except Exception:
+def _hidden_value(scope, xpath):
+    """Stripped value of the first match, or None only when it is absent."""
+    box = scope.locator(xpath)
+    if not box.count():
         return None
+    return box.first.input_value().strip() or None
 
 
-def search_learner_for_enroll(
-    driver, wait, learner_id, sched_id=None, navigate=True
-):
+def read_form_schedule(page):
+    """Return the hidden SchSchedId value on the search form, or None."""
+    return _hidden_value(page, FORM_SCHED_XPATH)
+
+
+def search_learner_for_enroll(page, learner_id, sched_id=None, navigate=True):
     """Search one learner on the schedule enroll page. Never enrolls.
 
-    Returns {"learner_id", "match_text", "enroll_ready", "page_url"}.
-    enroll_ready is True when an EnrollLearner link is present for the
-    operator to click manually.
+    Returns {"phase", "learner_id", "match_text", "enroll_ready", "uli_id",
+    "page_url"}. enroll_ready is True when a learner-row Enroll link is
+    present for the operator to click manually.
 
     navigate=False skips menu navigation (manual-schedule mode: the
     operator already opened the schedule's search form).
@@ -434,59 +352,51 @@ def search_learner_for_enroll(
     if not learner_id:
         raise ValueError("Empty Learner's ID.")
     if sched_id and navigate:
-        goto_schedule_enroll(driver, wait, sched_id)
+        goto_schedule_enroll(page, sched_id)
     else:
-        wait.until(EC.visibility_of_element_located((By.XPATH, LEARNER_ID_XPATH)))
+        page.locator(LEARNER_ID_XPATH).first.wait_for(state="visible")
 
-    _fill_by_xpath(driver, wait, LEARNER_ID_XPATH, learner_id)
+    _fill_by_xpath(page, LEARNER_ID_XPATH, learner_id)
 
     # Safety: the form carries its schedule in a hidden field — refuse to
     # search when it doesn't match the intended schedule (wrong-schedule
-    # enrollments are hard to undo).
-    try:
-        form_sched = driver.find_element(By.XPATH, FORM_SCHED_XPATH).get_attribute(
-            "value"
+    # enrollments are hard to undo). Only an absent field skips the check.
+    form_sched = read_form_schedule(page)
+    if sched_id and form_sched and form_sched != str(sched_id).strip():
+        raise ValueError(
+            f"Schedule mismatch: form targets SchSchedId={form_sched!r}, "
+            f"expected {str(sched_id).strip()!r}. Aborting before search."
         )
-        if sched_id and form_sched and form_sched.strip() != str(sched_id).strip():
-            raise ValueError(
-                f"Schedule mismatch: form targets SchSchedId={form_sched.strip()!r}, "
-                f"expected {str(sched_id).strip()!r}. Aborting before search."
-            )
-    except ValueError:
-        raise
-    except Exception:
-        pass  # hidden field absent: rely on the URL check in navigation
 
-    _click(driver, wait, SEARCH_BTN_XPATH)
+    _click(page, SEARCH_BTN_XPATH)
     # Result: ScheduleEnrollsAdd link on hit (row also holds the <code>
     # learner ID and <strong> name for the log); otherwise no-match.
-    # NOTE: search-only. The Enroll link is reported, never clicked —
-    # the operator verifies the name/DOB row and enrolls manually.
+    # The Enroll link is reported, never clicked.
+    link = page.locator(ENROLL_LINK_XPATH).first
     try:
-        link = WebDriverWait(driver, 5, poll_frequency=0.1).until(
-            EC.presence_of_element_located((By.XPATH, ENROLL_LINK_XPATH))
-        )
+        link.wait_for(state="attached", timeout=5000)
         enroll_ready = True
-        href = link.get_attribute("href") or ""
-        if sched_id and f"SchSchedId={str(sched_id).strip()}" not in href:
+    except PlaywrightTimeoutError:
+        enroll_ready = False
+    uli_id = None
+    if enroll_ready:
+        href = link.evaluate("a => a.href") or ""  # absolute, resolved URL
+        link_sched = parse_qs(urlsplit(href).query).get("SchSchedId")
+        if sched_id and link_sched != [str(sched_id).strip()]:
             raise ValueError(
                 f"Result enroll link targets a different schedule: {href!r}."
             )
         m = re.search(r"ULIId=(\d+)", href)
         uli_id = m.group(1) if m else None
-    except ValueError:
-        raise
-    except Exception:
-        enroll_ready = False
-        href = ""
-        uli_id = None
     try:
-        if enroll_ready:
-            row = link.find_element(By.XPATH, "./ancestor::tr[1]")
-            match_text = " ".join((row.text or "").split())
+        # Log text only; never a safety input.
+        row = link.locator("xpath=ancestor::tr[1]")
+        if not enroll_ready:
+            match_text = " ".join(page.locator("body").inner_text().split())[:300]
+        elif row.count():
+            match_text = " ".join(row.inner_text().split())
         else:
-            body_text = driver.find_element(By.TAG_NAME, "body").text or ""
-            match_text = " ".join(body_text.split())[:300]
+            match_text = ""
     except Exception:
         match_text = ""
     return {
@@ -495,71 +405,55 @@ def search_learner_for_enroll(
         "match_text": match_text,
         "enroll_ready": enroll_ready,
         "uli_id": uli_id,
-        "page_url": driver.current_url,
+        "page_url": page.url,
     }
 
 
-def read_enroll_details_ids(driver):
-    """Return (SchSchedId, ULIId) hidden values on the details form."""
-    try:
-        form = driver.find_element(By.XPATH, ENROLL_DETAILS_XPATH)
-        sched = form.find_element(
-            By.XPATH, ".//input[@name='SchSchedId']"
-        ).get_attribute("value")
-        uli = form.find_element(By.XPATH, ".//input[@name='ULIId']").get_attribute(
-            "value"
-        )
-        return ((sched or "").strip() or None, (uli or "").strip() or None)
-    except Exception:
+def read_enroll_details_ids(page):
+    """Return (SchSchedId, ULIId) hidden values on the details form.
+
+    Each is None only when its field (or the form) is absent.
+    """
+    form = page.locator(ENROLL_DETAILS_XPATH)
+    if not form.count():
         return (None, None)
+    form = form.first
+    return (
+        _hidden_value(form, "xpath=.//input[@name='SchSchedId']"),
+        _hidden_value(form, "xpath=.//input[@name='ULIId']"),
+    )
 
 
-def select_checkbox_by_label(driver, wait, name, target, retries=3):
+def select_checkbox_by_label(page, name, target):
     """Check a checkbox by its label text (exact, then difflib fallback)."""
     target_norm = target.strip().lower()
     xpath = f"//input[@type='checkbox' and @name='{name}']"
-    wait.until(EC.presence_of_element_located((By.XPATH, xpath)))
-    boxes = driver.find_elements(By.XPATH, xpath)
-    labeled = []
-    for b in boxes:
-        try:
-            text = (b.find_element(By.XPATH, "./ancestor::label[1]").text or "")
-        except Exception:
-            text = ""
-        labeled.append((b, text.strip() or (b.get_attribute("value") or "")))
-    chosen = None
-    for b, text in labeled:
-        if text.strip().lower() == target_norm:
-            chosen = (b, text)
-            break
-    if chosen is None:
-        norms = [t.strip().lower() for _, t in labeled]
+    boxes = page.locator(xpath)
+    boxes.first.wait_for(state="attached")
+    texts = boxes.evaluate_all(
+        "bs => bs.map(b => {"
+        " const l = b.parentElement && b.parentElement.closest('label');"
+        " return ((l ? l.innerText : '') || '').trim() || b.value || ''; })"
+    )
+    norms = [t.strip().lower() for t in texts]
+    if target_norm in norms:
+        i = norms.index(target_norm)
+    else:
         close = difflib.get_close_matches(target_norm, norms, n=1, cutoff=0.6)
-        if close:
-            chosen = next(
-                (b, t) for b, t in labeled if t.strip().lower() == close[0]
-            )
-    if chosen is None:
-        raise ValueError(
-            f"No checkbox {name}={target!r}. Available: {[t for _, t in labeled]}"
-        )
-    el, text = chosen
-    driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
-    if not el.is_selected():
-        try:
-            el.click()
-        except ElementClickInterceptedException:
-            driver.execute_script("arguments[0].click();", el)
-    assert el.is_selected(), f"Checkbox {name}={target!r} did not check."
-    return text
+        if not close:
+            raise ValueError(f"No checkbox {name}={target!r}. Available: {texts}")
+        i = norms.index(close[0])
+    el = boxes.nth(i)
+    if not el.is_checked():
+        _click(page, f"({xpath})[{i + 1}]")
+    assert el.is_checked(), f"Checkbox {name}={target!r} did not check."
+    return texts[i]
 
 
 NO_DISABILITY = {"na", "n/a", "none", "no", "-", ""}
 
 
-def fill_enroll_details(
-    driver, wait, data, expected_sched=None, expected_uli_id=None
-):
+def fill_enroll_details(page, data, expected_sched=None, expected_uli_id=None):
     """Autofill the post-Enroll details form. Fill-only: never submits.
 
     data keys: civil, educ, client_type, disability, emp_type (from the
@@ -567,10 +461,8 @@ def fill_enroll_details(
     sub-selects) are left for the operator and reported in "manual".
     Returns {"phase", "set", "manual", "sched", "uli_id"}.
     """
-    wait.until(
-        EC.visibility_of_element_located((By.XPATH, ENROLL_DETAILS_XPATH))
-    )
-    sched, uli = read_enroll_details_ids(driver)
+    page.locator(ENROLL_DETAILS_XPATH).first.wait_for(state="visible")
+    sched, uli = read_enroll_details_ids(page)
     if expected_sched and sched and sched != str(expected_sched).strip():
         raise ValueError(
             f"Details form targets schedule {sched!r}, expected "
@@ -584,14 +476,12 @@ def fill_enroll_details(
     done, manual = {}, []
 
     if data.get("civil"):
-        done["civil"] = select_by_fuzzy_text(driver, wait, "CivilId", data["civil"])
+        done["civil"] = select_by_fuzzy_text(page, "CivilId", data["civil"])
     else:
         manual.append("CivilId (empty in CSV)")
 
     if data.get("educ"):
-        done["education"] = select_by_fuzzy_text(
-            driver, wait, "EducIdId", data["educ"]
-        )
+        done["education"] = select_by_fuzzy_text(page, "EducIdId", data["educ"])
     else:
         manual.append("EducIdId (empty in CSV)")
 
@@ -601,9 +491,7 @@ def fill_enroll_details(
         parts = [p.strip() for p in data["client_type"].split(",") if p.strip()]
         for part in parts:
             try:
-                picked.append(
-                    select_checkbox_by_label(driver, wait, "selectedTypes", part)
-                )
+                picked.append(select_checkbox_by_label(page, "selectedTypes", part))
             except ValueError:
                 missing.append(part)
         done["client_type"] = picked
@@ -616,29 +504,25 @@ def fill_enroll_details(
 
     dis = (data.get("disability") or "").strip()
     if dis.lower() not in NO_DISABILITY:
-        done["pwd"] = select_by_fuzzy_text(driver, wait, "PWDClientID", "Yes")
+        done["pwd"] = select_by_fuzzy_text(page, "PWDClientID", "Yes")
         try:
-            WebDriverWait(driver, 5, poll_frequency=0.1).until(
-                EC.visibility_of_element_located((By.ID, "PwdId"))
-            )
-            done["disability"] = select_by_fuzzy_text(driver, wait, "PwdId", dis)
+            page.locator("#PwdId").wait_for(state="visible", timeout=5000)
+            done["disability"] = select_by_fuzzy_text(page, "PwdId", dis)
         except Exception:
             manual.append("PwdId (disability panel did not open)")
         manual.append("CauseId — cause of disability (no CSV source)")
     else:
-        done["pwd"] = select_by_fuzzy_text(driver, wait, "PWDClientID", "No")
+        done["pwd"] = select_by_fuzzy_text(page, "PWDClientID", "No")
 
     if data.get("emp_type"):
-        done["employment"] = select_by_fuzzy_text(
-            driver, wait, "EmpTypeId", data["emp_type"]
-        )
+        done["employment"] = select_by_fuzzy_text(page, "EmpTypeId", data["emp_type"])
     else:
         manual.append("EmpTypeId (empty in CSV)")
     manual.append("EmpStatId — status detail when employed (no CSV source)")
     manual.append("TrainStatusId / TypeScholarId / VoucherNumber (no CSV source)")
 
     # Enable Create for the operator (inline onclick only); never click #confirm.
-    select_radio_by_name_value(driver, wait, "Continue", "Yes")
+    select_radio_by_name_value(page, "Continue", "Yes")
     done["continue"] = "Yes"
     return {
         "phase": "details",

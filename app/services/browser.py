@@ -1,12 +1,21 @@
-"""Browser factory. Selenium Manager resolves chromedriver automatically."""
+"""Browser factory: Playwright driving the installed Google Chrome."""
 
-from selenium import webdriver
-from selenium.webdriver.support.ui import WebDriverWait
+from playwright.sync_api import sync_playwright
 
 
-def create_driver(wait_timeout=20):
-    """Create a maximized Chrome driver and return (driver, wait)."""
-    driver = webdriver.Chrome()
-    driver.maximize_window()
-    wait = WebDriverWait(driver, wait_timeout, poll_frequency=0.1)
-    return driver, wait
+def create_page(timeout_ms=20000):
+    """Launch a maximized headed Chrome and return (pw, browser, page)."""
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.launch(
+            channel="chrome", headless=False, args=["--start-maximized"]
+        )
+        context = browser.new_context(no_viewport=True)
+        context.set_default_timeout(timeout_ms)
+        # A no-op listener stops Playwright auto-dismissing dialogs, so the
+        # operator answers them in Chrome.
+        context.on("dialog", lambda dialog: None)
+        return pw, browser, context.new_page()
+    except Exception:
+        pw.stop()
+        raise
