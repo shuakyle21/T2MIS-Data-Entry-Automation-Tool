@@ -1,14 +1,19 @@
-"""Stage 1 automation against fake T2MIS pages (headless bundled Chromium).
+"""Stage 1 and Stage 2 automation against fake T2MIS pages (headless Chromium).
 
 Pages are served with context.route; any other request is aborted and DNS
 is disabled, so nothing reaches the real portal. All data is fictitious.
 Setup: .venv/bin/python -m playwright install chromium
 """
 
+import re
 import threading
 import time
 import unittest
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Locator
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
@@ -28,6 +33,8 @@ REGISTER_HTML = """<!doctype html><html><body>
 <input type="radio" name="Continue" value="Yes"><input type="radio" name="Continue" value="No">
 <input type="submit" id="sendRegister" value="Next">
 </form>
+<h4>Fake Qualification NC II <a class="btn btn-blue pull-right btn-xs"
+ href="/TVIAdmin/SearchStudent?tok=t1&amp;SchSchedId=744175">Enroll</a></h4>
 <script>
 window.__events = [];
 document.addEventListener('click', e => __events.push('click:' + (e.target.id || e.target.name)), true);
@@ -61,6 +68,87 @@ $('CityId').addEventListener('change', () =>
 
 HOME_HTML = "<!doctype html><html><body><p>Fake T2MIS home</p></body></html>"
 
+# Stage 2 pages. Clicks and submits go to sessionStorage so they survive
+# navigation; every request also lands in the route/server log.
+CLICK_LOG_JS = """<script>
+const __log = e => { const l = JSON.parse(sessionStorage.log || '[]'); l.push(e);
+  sessionStorage.log = JSON.stringify(l); };
+document.addEventListener('click', e => { const t = e.target.closest('a,button,input');
+  __log('click:' + (t ? (t.id || t.getAttribute('name') || t.textContent.trim()) : e.target.tagName)); }, true);
+document.addEventListener('submit', e => __log('submit:' + (e.target.id || e.target.action)), true);
+</script>"""
+
+# learner ID -> (name, schedule the result link targets, ULIId)
+LEARNERS = {
+    "FAKE-1001": ("Dela Prueba, Juana", None, "18430001"),
+    "FAKE-2002": ("Santos, Pedro Ficticio", "111111", "18430002"),
+}
+
+
+def search_html(sched, results=""):
+    sched_input = (
+        "" if sched is None
+        else f'<input type="text" name="SchSchedId" value="{sched}" hidden="hidden">'
+    )
+    return f"""<!doctype html><html><body>
+<form action="/TVIAdmin/SearchStudentproc" id="searchForm" method="get">
+<input type="text" name="uliFilter">{sched_input}
+<button type="submit" class="btn btn-blue">Search</button></form>
+{results}{CLICK_LOG_JS}</body></html>"""
+
+
+def results_html(learner, sched):
+    if learner not in LEARNERS:
+        return "<p>No record found.</p>"
+    name, link_sched, uli = LEARNERS[learner]
+    return f"""<table><tr><td><code>{learner}</code></td><td><strong>{name}</strong></td>
+<td><a href="/TVIAdmin/ScheduleEnrollsAdd?tok=z&amp;SchSchedId={link_sched or sched or automation.DEFAULT_SCHED_ID}&amp;ULIId={uli}"
+ class="btn btn-warning btn-xs">Enroll</a></td></tr></table>"""
+
+
+def details_html(sched, uli, panel=True):
+    uli_input = "" if uli is None else f'<input type="hidden" name="ULIId" value="{uli}">'
+    opts = lambda *xs: '<option value="">--Select--</option>' + "".join(
+        f'<option value="{i + 1}">{x}</option>' for i, x in enumerate(xs))
+    box = lambda v, label: (
+        f'<label><input type="checkbox" name="selectedTypes" value="{v}"> {label}</label>')
+    show = "setTimeout(() => $('pwdPanel').style.display = '', 300)" if panel else ""
+    return f"""<!doctype html><html><body>
+<form action="/TVIAdmin/ScheduleEnrollsAdd?tok=z&amp;SchSchedId={sched}&amp;ULIId={uli}" method="post">
+<input type="hidden" name="SchSchedId" value="{sched}">{uli_input}
+<select id="CivilId">{opts("Single", "Married", "Widow/er", "Separated")}</select>
+<select id="EducIdId">{opts("Elementary Graduate", "High School Graduate",
+                            "Senior High School Graduate", "College Graduate")}</select>
+<select id="PWDClientID">{opts("Yes", "No")}</select>
+<div id="pwdPanel" style="display:none"><select id="PwdId">{opts(
+    "Visual Disability", "Hearing Disability", "Mental/Intellectual")}</select>
+<select id="CauseId">{opts("Congenital", "Acquired")}</select></div>
+<select id="EmpTypeId">{opts("Employed", "Unemployed", "Self-Employed")}</select>
+{box(1, "Student")}{box(2, "4Ps Beneficiary")}{box(3, "Others")}
+<input type="checkbox" name="selectedTypes" value="OFW">
+<input type="radio" name="Continue" value="Yes"
+ onclick="document.getElementById('confirm').disabled = false">
+<input type="radio" name="Continue" value="No">
+<input type="submit" id="confirm" value="Create" disabled></form>
+<script>const $ = id => document.getElementById(id);
+$('PWDClientID').addEventListener('change', e => {{
+  if (e.target.options[e.target.selectedIndex].text === 'Yes') {{ {show} }} }});</script>
+{CLICK_LOG_JS}</body></html>"""
+
+
+def stage2_page(path, query):
+    """Fake Stage 2 page for a TVIAdmin path, or None. Shared with the harness."""
+    q = {k: v[0] for k, v in query.items()}
+    sched = q.get("SchSchedId")
+    if path.endswith("/SearchStudent"):
+        return search_html(None if q.get("noSched") else sched)
+    if path.endswith("/SearchStudentproc"):
+        return search_html(sched, results_html(q.get("uliFilter", ""), sched))
+    if path.endswith("/ScheduleEnrollsAdd"):
+        uli = None if q.get("noUli") else q.get("ULIId")
+        return details_html(sched, uli, panel=not q.get("noPanel"))
+    return None
+
 ROW = {
     "last_name": "Dela Prueba",
     "first_name": "Juana",
@@ -82,6 +170,18 @@ ROW = {
 }
 
 
+PORTAL = "https://t2mis.tesda.gov.ph"  # never reached: routed, DNS disabled
+SEARCH_PATH = "/TVIAdmin/SearchStudent?tok=t1&SchSchedId="
+DETAILS_PATH = "/TVIAdmin/ScheduleEnrollsAdd?tok=z&SchSchedId="
+DETAILS = {
+    "civil": "single",
+    "educ": "college",
+    "client_type": "Student, others, ofw, Nonexistent Type",
+    "disability": "visual",
+    "emp_type": "unemployed",
+}
+
+
 def serve_fake_portal(context, requests):
     """Route the T2MIS URLs to fake pages; abort everything else."""
 
@@ -92,6 +192,9 @@ def serve_fake_portal(context, requests):
             route.fulfill(content_type="text/html", body=REGISTER_HTML)
         elif req.url == automation.HOME_URL:
             route.fulfill(content_type="text/html", body=HOME_HTML)
+        elif (body := stage2_page(urlsplit(req.url).path,
+                                  parse_qs(urlsplit(req.url).query))) is not None:
+            route.fulfill(content_type="text/html", body=body)
         else:
             route.abort()
 
@@ -217,6 +320,146 @@ class AutomationTest(unittest.TestCase):
         self.assertIsNone(worker._await_decision())
         self.assertLess(time.monotonic() - start, 3)
         self.assertEqual(self.page.url, automation.REGISTER_URL)
+
+    # ---- Stage 2 ----
+    def open(self, path):
+        self.page.goto(PORTAL + path)
+        del self.requests[:]
+
+    def paths(self):
+        return [(m, urlsplit(u).path) for m, u in self.requests]
+
+    def click_log(self):
+        return self.page.evaluate("JSON.parse(sessionStorage.log || '[]')")
+
+    def assert_never_enrolled(self):
+        """Learner-row Enroll, Create (#confirm) and Submit never clicked."""
+        self.assertNotIn(("GET", "/TVIAdmin/ScheduleEnrollsAdd"), self.paths())
+        self.assertEqual([m for m, _ in self.requests if m != "GET"], [])
+        self.assertNotIn("click:confirm", self.click_log())
+        self.assertNotIn("click:Enroll", self.click_log())
+
+    def test_search_via_menu_reports_match_without_enrolling(self):
+        self.page.goto(automation.HOME_URL)
+        result = automation.search_learner_for_enroll(self.page, "FAKE-1001", "744175")
+        self.assertEqual(
+            result,
+            {
+                "phase": "search",
+                "learner_id": "FAKE-1001",
+                "match_text": "FAKE-1001 Dela Prueba, Juana Enroll",
+                "enroll_ready": True,
+                "uli_id": "18430001",
+                "page_url": PORTAL + "/TVIAdmin/SearchStudentproc?uliFilter=FAKE-1001&SchSchedId=744175",
+            },
+        )
+        self.assertEqual(self.click_log(), ["click:Search", "submit:searchForm"])
+        self.assert_never_enrolled()
+
+    def test_search_no_match(self):
+        self.open(SEARCH_PATH + "744175")
+        result = automation.search_learner_for_enroll(
+            self.page, "FAKE-9999", "744175", navigate=False
+        )
+        self.assertFalse(result["enroll_ready"])
+        self.assertIsNone(result["uli_id"])
+        self.assertIn("No record found", result["match_text"])
+
+    def test_search_aborts_on_form_schedule_mismatch(self):
+        self.open(SEARCH_PATH + "999999")
+        with self.assertRaisesRegex(ValueError, "Schedule mismatch.*'999999'.*'744175'"):
+            automation.search_learner_for_enroll(
+                self.page, "FAKE-1001", "744175", navigate=False
+            )
+        self.assertEqual(self.requests, [])  # Search never clicked
+
+    def test_search_aborts_when_result_link_targets_other_schedule(self):
+        self.open(SEARCH_PATH + "744175")
+        with self.assertRaisesRegex(ValueError, "different schedule.*SchSchedId=111111"):
+            automation.search_learner_for_enroll(
+                self.page, "FAKE-2002", "744175", navigate=False
+            )
+        self.assert_never_enrolled()
+
+    def test_absent_schedule_field_skips_only_that_check(self):
+        self.open(SEARCH_PATH + "744175&noSched=1")
+        self.assertIsNone(automation.read_form_schedule(self.page))
+        result = automation.search_learner_for_enroll(
+            self.page, "FAKE-1001", "744175", navigate=False
+        )
+        self.assertTrue(result["enroll_ready"])
+
+    def test_schedule_read_error_fails_closed(self):
+        boom = mock.patch.object(Locator, "input_value", side_effect=PlaywrightError("boom"))
+        self.open(SEARCH_PATH + "744175")
+        with boom, self.assertRaisesRegex(PlaywrightError, "boom"):
+            automation.search_learner_for_enroll(
+                self.page, "FAKE-1001", "744175", navigate=False
+            )
+        self.assertEqual(self.requests, [])  # Search never clicked
+        self.open(DETAILS_PATH + "744175&ULIId=18430001")
+        with boom, self.assertRaisesRegex(PlaywrightError, "boom"):
+            automation.fill_enroll_details(self.page, DETAILS, "744175", "18430001")
+        self.assertEqual(self.selected("CivilId"), "--Select--")
+        self.assertEqual(self.click_log(), [])
+
+    def test_fill_enroll_details_partial_client_type_fill_only(self):
+        self.open(DETAILS_PATH + "744175&ULIId=18430001")
+        result = automation.fill_enroll_details(self.page, DETAILS, "744175", "18430001")
+        self.assertEqual(
+            result["set"],
+            {
+                "civil": "Single",
+                "education": "College Graduate",
+                "client_type": ["Student", "Others", "OFW"],
+                "pwd": "Yes",
+                "disability": "Visual Disability",
+                "employment": "Unemployed",
+                "continue": "Yes",
+            },
+        )
+        self.assertIn(
+            "Client Type unmatched: ['Nonexistent Type'] (check manually)", result["manual"]
+        )
+        self.assertEqual((result["sched"], result["uli_id"]), ("744175", "18430001"))
+        checked = self.page.locator("[name=selectedTypes]:checked").evaluate_all(
+            "bs => bs.map(b => b.value)"
+        )
+        self.assertEqual(checked, ["1", "3", "OFW"])
+        self.assertEqual(self.selected("PwdId"), "Visual Disability")
+        # Continue=Yes enables Create for the operator; Create is never clicked.
+        self.assertTrue(self.page.locator("#confirm").is_enabled())
+        self.assert_never_enrolled()
+
+    def test_details_mismatch_aborts_before_filling(self):
+        cases = [
+            ("744175&ULIId=18430001", "18439999", "ULIId='18430001', expected '18439999'"),
+            ("111111&ULIId=18430001", "18430001", "schedule '111111', expected '744175'"),
+            # ULIId field absent: the schedule check still runs.
+            ("111111&ULIId=18430001&noUli=1", "18430001", "schedule '111111'"),
+        ]
+        for query, uli, message in cases:
+            with self.subTest(query=query):
+                self.open(DETAILS_PATH + query)
+                with self.assertRaisesRegex(ValueError, re.escape(message)):
+                    automation.fill_enroll_details(self.page, DETAILS, "744175", uli)
+                self.assertEqual(self.selected("CivilId"), "--Select--")
+                self.assertFalse(self.page.locator("#confirm").is_enabled())
+
+    def test_worker_row_schedule_override_mismatch_never_searches(self):
+        self.open(SEARCH_PATH + "744175")
+        worker = SeleniumWorker([], mode="enroll")
+        worker._page = self.page
+        worker._actual_sched = "744175"
+        failed = []
+        worker.row_failed.connect(lambda idx, msg: failed.append((idx, msg)))
+        threading.Timer(0.5, worker.request_stop).start()
+        row = {"Learner's ID": "FAKE-1001", "SchSchedId": "111111"}
+        self.assertIsNone(worker._run_enroll_row(self.page, 0, row))
+        self.assertEqual(
+            failed, [(0, "Row targets schedule 111111 but the open schedule is 744175.")]
+        )
+        self.assertEqual(self.requests, [])
 
 
 if __name__ == "__main__":
