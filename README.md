@@ -2,13 +2,13 @@
 
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
 ![PySide6](https://img.shields.io/badge/GUI-PySide6-149268)
-![Selenium](https://img.shields.io/badge/automation-Selenium-43B02A)
+![Playwright](https://img.shields.io/badge/automation-Playwright-2EAD33)
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
 Assisted data-entry tool for the TESDA T2MIS learner registration portal.
 It reads a verified masterlist CSV and fills the registration form row by row
-with Selenium — while a human operator reviews and submits every record.
+with Playwright — while a human operator reviews and submits every record.
 
 ![T2MIS Encoder main window with a loaded masterlist](docs/screenshot.png)
 
@@ -28,7 +28,6 @@ with Selenium — while a human operator reviews and submits every record.
 - [Privacy](#privacy)
 - [Troubleshooting](#troubleshooting)
 - [Packaging](#packaging)
-- [Legacy CLI](#legacy-cli)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -50,10 +49,20 @@ Common behavior across stages:
 
 ## Safety by design
 
-The tool is **fill-only**. It never clicks `sendRegister`, `Search`-submit
-bypasses, `Enroll` links, or `Create` buttons. Every row pauses for manual
-review, and only the operator submits in the browser. T2MIS login is manual —
-credentials are never stored, read from disk, or passed on the command line.
+The tool is **fill-only**: it never submits a record. It never clicks
+`sendRegister` / `Next` on the registration form, the learner-row `Enroll`
+link in Stage 2 search results, or `Create` on the enroll-details form.
+
+The clicks it does make are navigation and form inputs: the `REGISTER` menu,
+the consent and `Continue` radios, the client-type checkboxes, the Stage 2
+`Search` button, and, when it navigates to a schedule, that schedule's
+`Enroll` link, which only opens the Search Student form. Before searching it
+checks that the form targets the expected `SchSchedId`, and it aborts on a
+mismatch. Browser dialogs are left for the operator to answer.
+
+Every row pauses for manual review, and only the operator submits in the
+browser. T2MIS login is manual — credentials are never stored, read from
+disk, or passed on the command line.
 
 ## Requirements
 
@@ -63,8 +72,8 @@ credentials are never stored, read from disk, or passed on the command line.
 
 Dependencies are declared in `pyproject.toml` and locked in `uv.lock`:
 
-- `selenium` — form automation (chromedriver resolves via Selenium Manager,
-  nothing to install separately)
+- `playwright` — form automation; drives your installed Google Chrome, so
+  the app needs no separate browser download
 - `PySide6` — desktop app
 - `python-docx` — Stage 3 attendance generation
 
@@ -148,13 +157,13 @@ Missing flags are added automatically on load.
 | Step | Detail |
 | :--- | :--- |
 | Load | CSV parsed as `utf-8-sig`; required headers validated; progress flags honored |
-| Fill | Text fields via `send_keys` plus `input`/`change` event dispatch for page validators |
+| Fill | Text fields typed with real key events (`press_sequentially`) plus a `change` event for page validators |
 | Matching | Dropdowns resolve by exact → token-weighted → `difflib` match (tolerates e.g. `REGION XII` vs `XII - SOCCSKSARGEN`) |
 | Cascades | `Region → Province → City` (birth and present address) plus `City → District`, each with explicit AJAX waits |
 | Normalization | Dates zero-padded to `mm/dd/yyyy`; numeric districts mapped to Roman (`3 → III`) |
 | Consent | `Allow=True` / `Continue=Yes` radios clicked natively so the page `check()` validator fires |
-| Threading | Selenium runs on a `QThread` worker; the GUI only exchanges signals, never touches the driver |
-| Resilience | Stale-element retries, click-intercept fallback, per-row immediate persistence |
+| Threading | Playwright runs on a `QThread` worker; the GUI only exchanges signals, never touches the browser |
+| Resilience | Each click waits until the element is visible and enabled, falls back to a dispatched click when something covers it, and fires at most once; per-row immediate persistence |
 
 ## Project structure
 
@@ -165,19 +174,20 @@ app/
     main_window.py           # window: file card, preview, controls, log, attendance
     styles.py                # central QSS theme
   services/
-    automation.py            # Selenium fill/search engine (Qt-free)
+    automation.py            # Playwright fill/search engine (Qt-free)
     csv_loader.py            # CSV load, validation, Done/Enrolled persistence
-    browser.py               # webdriver factory (Selenium Manager chromedriver)
+    browser.py               # launches installed Google Chrome via Playwright
     attendance.py            # Stage 3 DOCX batch generator (Qt-free)
   workers/
     selenium_worker.py       # QThread bridge (signals only, no widgets)
+tests/
+  test_automation.py         # both stages against fake T2MIS pages (headless Chromium)
 data/
   registrants.sample.csv     # Stage 1 schema reference (fictitious rows)
   enrollees.sample.csv       # Stages 2–3 schema reference (fictitious rows)
 docs/
   screenshot.png             # app screenshot
 attendance_template.docx     # Stage 3 template ({INSERT SCHOOL/PROGRAM/DATE})
-main.py                      # legacy terminal filler (see below)
 run_app.sh                   # launcher: .venv/bin/python -m app.main
 ```
 
@@ -206,24 +216,21 @@ For a distributable `.app`, bundle with PyInstaller (`--windowed --onedir`)
 and wrap in a DMG. Distribution outside the App Store requires a Developer ID
 signature and notarization for Gatekeeper.
 
-## Legacy CLI
-
-`main.py` at the repo root is the original terminal-driven Stage 1 filler,
-kept for reference and headless use. It shares the same fill semantics as
-`app/services/automation.py` but runs outside the desktop app:
-
-```sh
-.venv/bin/python main.py   # expects data/registrants.csv; prompts in the terminal
-```
-
-New work should target the desktop app; the CLI receives no new features.
-
 ## Contributing
 
 1. Create a feature branch from `main`.
 2. Keep automation code Qt-free (`app/services/`) and widget code out of the
    worker (`app/workers/` exchanges signals only).
-3. Verify with `uv sync` and a dry run of the desktop app before opening a PR.
+3. Run the tests before opening a PR. They drive fake T2MIS pages in
+   headless Chromium and never reach the real portal:
+
+   ```sh
+   uv sync
+   .venv/bin/python -m playwright install chromium   # once, for the tests
+   .venv/bin/python -m unittest -v
+   ```
+
+   Then do a dry run of the desktop app.
 4. Never commit real learner data — samples only.
 
 ## License
