@@ -189,6 +189,9 @@ def _ensure_nav_expanded(page):
 def _click(page, xpath):
     """Click; falls back to a dispatched click when something covers it."""
     el = page.locator(xpath).first
+    handle = el.element_handle()
+    handle.wait_for_element_state("visible")
+    handle.wait_for_element_state("enabled")
     try:
         el.click(timeout=3000)
     except PlaywrightTimeoutError:

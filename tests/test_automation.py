@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from app.services import automation
@@ -184,6 +185,24 @@ class AutomationTest(unittest.TestCase):
         )
         automation.select_radio_by_name_value(self.page, "Allow", "True")
         self.assertTrue(self.page.locator("input").is_checked())
+
+    def test_radio_click_waits_until_enabled(self):
+        self.page.set_content(
+            """<input type="radio" name="Allow" value="True" disabled>
+            <script>window.__clicks = [];
+            document.addEventListener('click', e => __clicks.push(e.target.disabled), true);
+            setTimeout(() => document.querySelector('input').disabled = false, 3500);</script>"""
+        )
+        automation.select_radio_by_name_value(self.page, "Allow", "True")
+        self.assertEqual(self.page.evaluate("window.__clicks"), [False])
+
+    def test_radio_never_clickable_raises_without_checking(self):
+        for attrs in ("disabled", 'style="display:none"'):
+            with self.subTest(attrs=attrs):
+                self.page.set_content(f'<input type="radio" name="Allow" value="True" {attrs}>')
+                with self.assertRaises(PlaywrightTimeoutError):
+                    automation.select_radio_by_name_value(self.page, "Allow", "True")
+                self.assertFalse(self.page.locator("input").is_checked())
 
     def test_worker_pump_tracks_navigation_and_returns_on_stop(self):
         self.page.goto(automation.HOME_URL)
