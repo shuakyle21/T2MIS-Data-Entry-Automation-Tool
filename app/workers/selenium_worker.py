@@ -1,4 +1,4 @@
-"""QThread worker that runs the Selenium fill/search loop off the GUI thread.
+"""QThread worker that runs the browser fill/search loop off the GUI thread.
 
 Protocol (mirrors the CLI script):
 - Worker opens one Chrome session, navigates to T2MIS home, emits
@@ -16,15 +16,14 @@ Protocol (mirrors the CLI script):
   confirm_fill(), autofills the details form (fill-only, never Creates),
   emits row_filled again, and blocks for Next/Retry/Skip.
 - Failures emit row_failed and block for retry/skip/stop.
-- request_stop() halts cleanly; the driver always quits in the worker.
+- request_stop() halts cleanly; the browser always closes in the worker.
+- Every wait pumps Playwright (page.wait_for_timeout) so page.url and
+  dialogs stay live while the operator works in Chrome.
 """
 
 import threading
 
 from PySide6.QtCore import QThread, Signal
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
 
 from app.services import automation, browser
 from app.services.csv_loader import (
@@ -55,6 +54,7 @@ class SeleniumWorker(QThread):
         self._schedule_id = str(schedule_id or "").strip()
         self._actual_sched = None  # Stage 2: SchSchedId read from the open form
         self._stop = False
+        self._page = None  # created and used only on the worker thread
         self._login_event = threading.Event()
         self._schedule_event = threading.Event()
         self._review_event = threading.Event()
@@ -94,41 +94,52 @@ class SeleniumWorker(QThread):
     def run(self):
         ok = failed = 0
         stopped = False
-        driver = None
+        pw = chrome = None
         try:
-            driver, wait = browser.create_driver()
+            pw, chrome, page = browser.create_page()
+            self._page = page
             try:
-                driver.get(automation.HOME_URL)
+                page.goto(automation.HOME_URL)
             except Exception as e:
                 self.log.emit(f"Could not open T2MIS home: {e}")
             self.log.emit("Log in to T2MIS in the opened Chrome window, then press Continue.")
             self.login_required.emit()
-            self._login_event.wait()
+            self._pump(self._login_event)
             if self._stop:
                 stopped = True
             elif self._mode == "enroll":
-                if not self._wait_for_schedule(driver, wait):
+                if not self._wait_for_schedule(page):
                     stopped = True
                 else:
-                    ok, failed = self._run_rows(driver, wait)
+                    ok, failed = self._run_rows(page)
                     if self._stop:
                         stopped = True
             else:
-                ok, failed = self._run_rows(driver, wait)
+                ok, failed = self._run_rows(page)
                 if self._stop:
                     stopped = True
         except Exception as e:
             self.log.emit(f"Worker error: {type(e).__name__}: {e}")
         finally:
             try:
-                if driver is not None:
-                    driver.quit()
+                if chrome is not None:
+                    chrome.close()
+            except Exception:
+                pass
+            try:
+                if pw is not None:
+                    pw.stop()
             except Exception:
                 pass
             self.finished.emit({"ok": ok, "failed": failed, "stopped": stopped})
 
     # ---- helpers (worker thread) ----
-    def _wait_for_schedule(self, driver, wait):
+    def _pump(self, event):
+        """Block until event or stop while Playwright keeps processing events."""
+        while not event.is_set() and not self._stop:
+            self._page.wait_for_timeout(200)
+
+    def _wait_for_schedule(self, page):
         """Block until the operator opens the schedule search form.
 
         Returns True once the Search Student form is showing; False on stop.
@@ -141,16 +152,12 @@ class SeleniumWorker(QThread):
             )
             self.schedule_required.emit()
             self._schedule_event.clear()
-            while not self._schedule_event.wait(0.2):
-                if self._stop:
-                    return False
+            self._pump(self._schedule_event)
             if self._stop:
                 return False
             try:
-                WebDriverWait(driver, 3, poll_frequency=0.1).until(
-                    EC.visibility_of_element_located(
-                        (By.XPATH, automation.LEARNER_ID_XPATH)
-                    )
+                page.locator(automation.LEARNER_ID_XPATH).first.wait_for(
+                    state="visible", timeout=3000
                 )
             except Exception:
                 self.log.emit(
@@ -158,7 +165,7 @@ class SeleniumWorker(QThread):
                     "Enroll page and press Continue again."
                 )
                 continue
-            actual = automation.read_form_schedule(driver)
+            actual = automation.read_form_schedule(page)
             self._actual_sched = actual or self._schedule_id
             self.log.emit(
                 f"Schedule selected (SchSchedId={self._actual_sched}). "
@@ -170,16 +177,14 @@ class SeleniumWorker(QThread):
     def _await_decision(self):
         """Block for Next / Fill / Retry / Skip / Stop. Returns action or None."""
         self._review_event.clear()
-        while not self._review_event.wait(0.2):
-            if self._stop:
-                return None
+        self._pump(self._review_event)
         if self._stop:
             return None
         action = self._action
         self._action = "next"
         return action
 
-    def _run_rows(self, driver, wait):
+    def _run_rows(self, page):
         """Fill/search loop shared by both modes. Returns (ok, failed)."""
         ok = failed = 0
         i = 0
@@ -188,7 +193,7 @@ class SeleniumWorker(QThread):
                 break
             idx, row = self._pending[i]
             if self._mode == "enroll":
-                action = self._run_enroll_row(driver, wait, idx, row)
+                action = self._run_enroll_row(page, idx, row)
                 if action is None:
                     break
                 if action == "ok":
@@ -205,7 +210,7 @@ class SeleniumWorker(QThread):
                 )
                 self.row_started.emit(idx)
                 try:
-                    result = automation.fill_registration(driver, wait, data)
+                    result = automation.fill_registration(page, data)
                     ok += 1
                     self.row_filled.emit(idx, result)
                     self.log.emit(
@@ -228,7 +233,7 @@ class SeleniumWorker(QThread):
                 i += 1  # next or skip both advance; UI persists flags only on Next
         return ok, failed
 
-    def _run_enroll_row(self, driver, wait, idx, row):
+    def _run_enroll_row(self, page, idx, row):
         """Two-phase enroll for one row.
 
         Returns "ok" (advanced), "failed" (advanced), "retry" (same row),
@@ -252,8 +257,7 @@ class SeleniumWorker(QThread):
         self.row_started.emit(idx)
         try:
             result = automation.search_learner_for_enroll(
-                driver,
-                wait,
+                page,
                 enroll["learner_id"],
                 self._actual_sched or enroll["sched_id"],
                 navigate=False,
@@ -282,8 +286,7 @@ class SeleniumWorker(QThread):
                 return "failed"
             try:
                 details = automation.fill_enroll_details(
-                    driver,
-                    wait,
+                    page,
                     row_to_enroll_details(row),
                     expected_sched=self._actual_sched or enroll["sched_id"],
                     expected_uli_id=result.get("uli_id"),

@@ -9,4 +9,5 @@ dependencies = [
     "selenium>=4.51.0",
     "pyside6>=6.8,<6.12",
     "python-docx>=1.1.2",
+    "playwright>=1.65.3",
 ]
