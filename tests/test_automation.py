@@ -78,10 +78,12 @@ document.addEventListener('click', e => { const t = e.target.closest('a,button,i
 document.addEventListener('submit', e => __log('submit:' + (e.target.id || e.target.action)), true);
 </script>"""
 
-# learner ID -> (name, schedule the result link targets, ULIId)
+# learner ID -> (name, schedule the result link targets, ULIId);
+# None targets the searched schedule, "" leaves SchSchedId off the link.
 LEARNERS = {
     "FAKE-1001": ("Dela Prueba, Juana", None, "18430001"),
     "FAKE-2002": ("Santos, Pedro Ficticio", "111111", "18430002"),
+    "FAKE-3003": ("Reyes, Ana Ficticia", "", "18430003"),
 }
 
 
@@ -101,8 +103,10 @@ def results_html(learner, sched):
     if learner not in LEARNERS:
         return "<p>No record found.</p>"
     name, link_sched, uli = LEARNERS[learner]
+    sched_param = "" if link_sched == "" else (
+        f"&amp;SchSchedId={link_sched or sched or automation.DEFAULT_SCHED_ID}")
     return f"""<table><tr><td><code>{learner}</code></td><td><strong>{name}</strong></td>
-<td><a href="/TVIAdmin/ScheduleEnrollsAdd?tok=z&amp;SchSchedId={link_sched or sched or automation.DEFAULT_SCHED_ID}&amp;ULIId={uli}"
+<td><a href="/TVIAdmin/ScheduleEnrollsAdd?tok=z{sched_param}&amp;ULIId={uli}"
  class="btn btn-warning btn-xs">Enroll</a></td></tr></table>"""
 
 
@@ -380,6 +384,17 @@ class AutomationTest(unittest.TestCase):
                 self.page, "FAKE-2002", "744175", navigate=False
             )
         self.assert_never_enrolled()
+
+    def test_result_link_schedule_must_equal_not_contain(self):
+        # noSched skips the form check so only the result-link check runs.
+        for learner, sched in (("FAKE-1001", "74417"), ("FAKE-3003", "744175")):
+            with self.subTest(learner=learner, sched=sched):
+                self.open(SEARCH_PATH + "744175&noSched=1")
+                with self.assertRaisesRegex(ValueError, "different schedule"):
+                    automation.search_learner_for_enroll(
+                        self.page, learner, sched, navigate=False
+                    )
+                self.assert_never_enrolled()
 
     def test_slow_search_response_submits_once(self):
         self.open(SEARCH_PATH + "744175")

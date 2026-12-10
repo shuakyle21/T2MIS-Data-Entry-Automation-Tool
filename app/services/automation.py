@@ -8,6 +8,7 @@ are verbatim preserves of the proven script.
 import difflib
 import math
 import re
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -382,7 +383,8 @@ def search_learner_for_enroll(page, learner_id, sched_id=None, navigate=True):
     uli_id = None
     if enroll_ready:
         href = link.evaluate("a => a.href") or ""  # resolved, like Selenium
-        if sched_id and f"SchSchedId={str(sched_id).strip()}" not in href:
+        link_sched = parse_qs(urlsplit(href).query).get("SchSchedId")
+        if sched_id and link_sched != [str(sched_id).strip()]:
             raise ValueError(
                 f"Result enroll link targets a different schedule: {href!r}."
             )
